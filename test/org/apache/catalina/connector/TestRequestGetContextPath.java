@@ -252,6 +252,17 @@ public class TestRequestGetContextPath {
     }
 
 
+    @Test(timeout = 10000)
+    public void testGetContextPathManySlashes() {
+        StringBuilder sb = new StringBuilder("/examples");
+        for (int i = 0; i < 100000; i++) {
+            sb.append('/');
+        }
+        sb.append("async/async0");
+        doTestGetContextPath("/examples", sb.toString(), "/examples");
+    }
+
+
     private static void doTestGetContextPath(String canonicalContextPath, String requestUri, String expected) {
         ServletContext servletContext = EasyMock.createMock(ServletContext.class);
         EasyMock.expect(servletContext.getContextPath()).andStubReturn(canonicalContextPath);
