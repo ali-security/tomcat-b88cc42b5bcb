@@ -50,6 +50,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
@@ -63,9 +64,20 @@ import org.apache.catalina.valves.TesterAccessLogValve;
 import org.apache.tomcat.unittest.TesterContext;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.descriptor.web.ErrorPage;
+import org.apache.tomcat.util.scan.StandardJarScanner;
 import org.easymock.EasyMock;
 
 public class TestAsyncContextImpl extends TomcatBaseTest {
+
+    /*
+     * Some of the tests use a request URI that contains an encoded reverse solidus which the connector decodes. The
+     * resulting backslash is only accepted if backslashes are allowed. That is a JVM wide setting that is read when
+     * CoyoteAdapter is loaded so it applies to the entire test class.
+     */
+    @BeforeClass
+    public static void allowBackslash() {
+        System.setProperty("org.apache.catalina.connector.CoyoteAdapter.ALLOW_BACKSLASH", "true");
+    }
 
     // Time for a request to process (need to allow for threads to start etc.)
     private static final long REQUEST_TIME = 1500;
@@ -2822,6 +2834,170 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
                 // Ignore
             } finally {
                 threadCompleteLatch.countDown();
+            }
+        }
+    }
+
+
+    /*
+     * The request URI includes dot segments that return to the context path. The remainder of the URI must still be
+     * used for the dispatch. The servlet should see exactly the same path info before and after the dispatch.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPathRepeated() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * The dot segments that climb out of the context follow other segments rather than immediately following the
+     * context path.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsLaterClimbOutOfContext() throws Exception {
+        doTestAsyncDispatchPath("/test/a/b/c/../../../../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchEncodedDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/%2e%2e/test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * A failed dispatch must not change the state of the request. The application must be able to recover from the
+     * failure. In particular, the async attributes that record the original request must not have been set by the
+     * failed attempt.
+     */
+    @Test
+    public void testAsyncDispatchFailureLeavesRequestUnchanged() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+        // Disable class path scanning - it slows the tests down by almost an order of magnitude
+        ((StandardJarScanner) context.getJarScanner()).setScanClassPath(false);
+
+        Wrapper w = Tomcat.addServlet(context, "recover", new AsyncDispatchFailureServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/recover", "recover");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/recover", responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        // Failed with UnsupportedOperationException, no async attribute set, then the recovery dispatch worked
+        Assert.assertEquals("UOE|null|dispatched", responseBody.toString());
+    }
+
+
+    private static class AsyncDispatchFailureServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            if (req.getDispatcherType() == DispatcherType.ASYNC) {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute("result") + "|dispatched");
+                return;
+            }
+
+            AsyncContext ac = req.startAsync();
+            String result;
+            try {
+                // Escapes the context so there is no dispatcher
+                ac.dispatch("/../outside");
+                result = "dispatched?";
+            } catch (UnsupportedOperationException e) {
+                result = "UOE";
+            }
+            // The async attributes (set when a dispatch is made) must not have been set by the failed attempt
+            result = result + "|" + req.getAttribute(AsyncContext.ASYNC_REQUEST_URI);
+            req.setAttribute("result", result);
+            // Recover from the failure
+            ac.dispatch();
+        }
+    }
+
+
+    /*
+     * Path parameters are removed before the request URI is decoded so an encoded solidus or reverse solidus within one
+     * is not a separator. The path used for the dispatch is the path that follows the path parameters.
+     */
+    @Test
+    public void testAsyncDispatchEncodedSeparatorInPathParameter() throws Exception {
+        doTestAsyncDispatchPaths(new String[][] { { "/test;v=%2fignored/semicolon/foo", "/foo|/foo" },
+                { "/test;v=%5cignored/semicolon/foo", "/foo|/foo" } }, 200);
+    }
+
+
+    /*
+     * The handling of encoded solidus and encoded reverse solidus by the connector is controlled by the JVM wide
+     * UDecoder.ALLOW_ENCODED_SLASH (set in setUp()) and CoyoteAdapter.ALLOW_BACKSLASH (set in allowBackslash())
+     * system properties.
+     */
+    private void doTestAsyncDispatchPaths(String[][] cases, int expectedStatus) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+        // Disable class path scanning - it slows the tests down by almost an order of magnitude
+        ((StandardJarScanner) context.getJarScanner()).setScanClassPath(false);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        for (String[] testCase : cases) {
+            ByteChunk responseBody = new ByteChunk();
+            int rc = getUrl("http://localhost:" + getPort() + testCase[0], responseBody, null);
+
+            Assert.assertEquals(testCase[0], expectedStatus, rc);
+            if (expectedStatus == 200) {
+                Assert.assertEquals(testCase[0], testCase[1], responseBody.toString());
+            }
+        }
+    }
+
+
+    private void doTestAsyncDispatchPath(String path, String expected) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+        // Disable class path scanning - it slows the tests down by almost an order of magnitude
+        ((StandardJarScanner) context.getJarScanner()).setScanClassPath(false);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + path, responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        Assert.assertEquals(expected, responseBody.toString());
+    }
+
+
+    private static class AsyncDispatchPathInfoServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            if (req.getAttribute("first") == null) {
+                req.setAttribute("first", req.getPathInfo());
+                AsyncContext ac = req.startAsync();
+                ac.dispatch();
+            } else {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute("first") + "|" + req.getPathInfo());
             }
         }
     }
